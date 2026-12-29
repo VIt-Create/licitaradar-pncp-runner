@@ -1,0 +1,138 @@
+name: Sincronização PNCP LicitaRadar
+
+on:
+  # Todos os dias às 08:00 no horário de São Paulo (UTC-3).
+  schedule:
+    - cron: "0 11 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: none
+  actions: write
+  id-token: write
+
+concurrency:
+  group: licitaradar-pncp-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-pncp:
+    name: Atualizar licitações pelo PNCP
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Processar lotes sucessivos e continuar pelo cursor salvo
+        shell: pwsh
+        env:
+          SYNC_ENDPOINT: https://licitavale.lovable.app/api/public/hooks/sync-pncp
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:ACTIONS_ID_TOKEN_REQUEST_URL) -or
+              [string]::IsNullOrWhiteSpace($env:ACTIONS_ID_TOKEN_REQUEST_TOKEN) -or
+              [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+            throw "As credenciais OIDC ou GITHUB_TOKEN não estão disponíveis."
+          }
+
+          $iteration = 0
+          $maxIterations = 90
+          $cycleCompleted = $false
+
+          while ($iteration -lt $maxIterations) {
+            $iteration++
+            Write-Host "Iniciando lote $iteration/$maxIterations desta execução..."
+            $attempt = 0
+            $responseData = $null
+
+            while ($true) {
+              $attempt++
+
+              # Solicita um token OIDC novo para cada tentativa.
+              $separator = if ($env:ACTIONS_ID_TOKEN_REQUEST_URL.Contains("?")) { "&" } else { "?" }
+              $oidcUri = $env:ACTIONS_ID_TOKEN_REQUEST_URL + $separator + "audience=licitaradar-pncp-sync"
+              $oidc = Invoke-RestMethod -Method Get -Uri $oidcUri -Headers @{
+                Authorization = "Bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+                Accept = "application/json"
+              }
+              $idToken = $oidc.value
+              if ([string]::IsNullOrWhiteSpace($idToken)) {
+                throw "O GitHub não retornou um token OIDC válido."
+              }
+
+              $httpStatus = 0
+              $responseText = ""
+              try {
+                $http = Invoke-WebRequest -UseBasicParsing -Method Post -Uri $env:SYNC_ENDPOINT -Headers @{
+                  Authorization = "Bearer $idToken"
+                } -ContentType "application/json" -Body "{}" -TimeoutSec 180
+                $httpStatus = [int]$http.StatusCode
+                $responseText = [string]$http.Content
+              }
+              catch {
+                $exception = $_.Exception
+                if ($null -ne $exception.Response) {
+                  try { $httpStatus = [int]$exception.Response.StatusCode } catch {}
+                  try {
+                    $stream = $exception.Response.GetResponseStream()
+                    if ($null -ne $stream) {
+                      $reader = New-Object System.IO.StreamReader($stream)
+                      $responseText = $reader.ReadToEnd()
+                      $reader.Dispose()
+                    }
+                  } catch {}
+                }
+                Write-Warning "Falha HTTP na tentativa ${attempt}: $($exception.Message)"
+              }
+
+              if (-not [string]::IsNullOrWhiteSpace($responseText)) {
+                try {
+                  $responseData = $responseText | ConvertFrom-Json -ErrorAction Stop
+                }
+                catch {
+                  $responseData = $null
+                }
+              }
+
+              $hasSkipped = $false
+              if ($null -ne $responseData) {
+                $hasSkipped = $responseData.PSObject.Properties.Name -contains "skipped"
+              }
+
+              if ($httpStatus -ge 200 -and $httpStatus -lt 300 -and
+                  $null -ne $responseData -and $responseData.ok -eq $true -and
+                  -not $hasSkipped) {
+                break
+              }
+
+              Write-Warning "Tentativa $attempt/10 não concluiu o lote $iteration (HTTP $httpStatus)."
+              if ($responseText) { Write-Host $responseText }
+              if ($attempt -ge 10) {
+                throw "Limite de tentativas atingido no lote $iteration."
+              }
+              Start-Sleep -Seconds 30
+            }
+
+            $responseData | Select-Object ok, cycleCompleted, inserted, updated, scanned, pages, failed, errors |
+              ConvertTo-Json -Depth 10 | Write-Host
+
+            if ($responseData.cycleCompleted -eq $true) {
+              $cycleCompleted = $true
+              Write-Host "Varredura completa: todos os conectores concluíram o ciclo."
+              break
+            }
+
+            Write-Host "Ciclo incompleto. O próximo lote continuará do cursor salvo."
+          }
+
+          if (-not $cycleCompleted) {
+            Write-Host "Limite seguro de 90 lotes desta execução atingido. Solicitando continuação automática pelo cursor salvo."
+            $dispatchUri = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/workflows/sync-pncp.yml/dispatches"
+            $dispatchBody = @{ ref = "main" } | ConvertTo-Json -Compress
+            Invoke-RestMethod -Method Post -Uri $dispatchUri -Headers @{
+              Authorization = "Bearer $env:GH_TOKEN"
+              Accept = "application/vnd.github+json"
+              "X-GitHub-Api-Version" = "2022-11-28"
+            } -ContentType "application/json" -Body $dispatchBody
+            Write-Host "Continuação solicitada. A próxima execução iniciará após esta liberar o grupo de concorrência."
+          }
