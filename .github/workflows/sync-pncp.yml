@@ -5,6 +5,12 @@ on:
   schedule:
     - cron: "0 11 * * *"
   workflow_dispatch:
+    inputs:
+      auth_check_only:
+        description: "Executar somente o teste de autenticação OIDC, sem sincronizar"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: none
@@ -26,6 +32,7 @@ jobs:
         env:
           SYNC_ENDPOINT: https://licitavale.lovable.app/api/public/hooks/sync-pncp
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUTH_CHECK_ONLY: ${{ inputs.auth_check_only }}
         run: |
           $ErrorActionPreference = "Stop"
 
@@ -33,6 +40,34 @@ jobs:
               [string]::IsNullOrWhiteSpace($env:ACTIONS_ID_TOKEN_REQUEST_TOKEN) -or
               [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
             throw "As credenciais OIDC ou GITHUB_TOKEN não estão disponíveis."
+          }
+
+          if ($env:AUTH_CHECK_ONLY -eq "true") {
+            $separator = if ($env:ACTIONS_ID_TOKEN_REQUEST_URL.Contains("?")) { "&" } else { "?" }
+            $oidcUri = $env:ACTIONS_ID_TOKEN_REQUEST_URL + $separator + "audience=licitaradar-pncp-sync"
+            $oidc = Invoke-RestMethod -Method Get -Uri $oidcUri -Headers @{
+              Authorization = "Bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+              Accept = "application/json"
+            }
+            $idToken = $oidc.value
+            if ([string]::IsNullOrWhiteSpace($idToken)) {
+              throw "O GitHub não retornou um token OIDC válido."
+            }
+
+            $checkUri = $env:SYNC_ENDPOINT + "?auth-check=1"
+            $check = Invoke-WebRequest -UseBasicParsing -Method Post -Uri $checkUri -Headers @{
+              Authorization = "Bearer $idToken"
+            } -ContentType "application/json" -Body "{}" -TimeoutSec 30
+            $checkData = [string]$check.Content | ConvertFrom-Json -ErrorAction Stop
+            if ([int]$check.StatusCode -ne 200 -or
+                $checkData.ok -ne $true -or
+                $checkData.authenticated -ne $true -or
+                $checkData.mode -ne "auth-check") {
+              throw "A validação OIDC não retornou a confirmação esperada."
+            }
+            Write-Host "OIDC autenticado em produção. Nenhuma sincronização foi executada."
+            $checkData | ConvertTo-Json -Depth 5 | Write-Host
+            exit 0
           }
 
           $iteration = 0
