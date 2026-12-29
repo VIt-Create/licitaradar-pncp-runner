@@ -109,25 +109,32 @@ jobs:
                 $retryAfterHeader = [string]$http.Headers["Retry-After"]
               }
               catch {
-                $exception = $_.Exception
+                # In PowerShell 7, Invoke-WebRequest may dispose the underlying
+                # HttpResponseMessage before the catch block. ErrorDetails.Message
+                # is the response body captured by the cmdlet and must be read first.
+                $errorRecord = $_
+                $exception = $errorRecord.Exception
+                if ($null -ne $errorRecord.ErrorDetails -and
+                    -not [string]::IsNullOrWhiteSpace([string]$errorRecord.ErrorDetails.Message)) {
+                  $responseText = [string]$errorRecord.ErrorDetails.Message
+                }
                 if ($null -ne $exception.Response) {
                   try { $httpStatus = [int]$exception.Response.StatusCode } catch {}
                   try { $retryAfterHeader = [string]$exception.Response.Headers["Retry-After"] } catch {}
-                  try {
-                    # PowerShell 7 / .NET (ubuntu-latest) exposes HttpResponseMessage.Content,
-                    # while Windows PowerShell exposes GetResponseStream(). Support both.
-                    if ($null -ne $exception.Response.Content) {
-                      $responseText = $exception.Response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-                    } elseif ($null -ne $exception.Response.GetResponseStream) {
-                      $stream = $exception.Response.GetResponseStream()
-                      if ($null -ne $stream) {
-                        $reader = New-Object System.IO.StreamReader($stream)
-                        $responseText = $reader.ReadToEnd()
-                        $reader.Dispose()
+                  # Fallback only for response types that still expose a readable stream.
+                  if ([string]::IsNullOrWhiteSpace($responseText)) {
+                    try {
+                      if ($null -ne $exception.Response.GetResponseStream) {
+                        $stream = $exception.Response.GetResponseStream()
+                        if ($null -ne $stream) {
+                          $reader = New-Object System.IO.StreamReader($stream)
+                          $responseText = $reader.ReadToEnd()
+                          $reader.Dispose()
+                        }
                       }
+                    } catch {
+                      Write-Warning "Não foi possível ler o corpo alternativo da resposta HTTP: $($_.Exception.Message)"
                     }
-                  } catch {
-                    Write-Warning "Não foi possível ler o corpo da resposta HTTP: $($_.Exception.Message)"
                   }
                 }
                 Write-Warning "Falha HTTP na tentativa ${attempt}: $($exception.Message)"
