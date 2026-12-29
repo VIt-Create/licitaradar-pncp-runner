@@ -72,16 +72,19 @@ jobs:
 
           $iteration = 0
           $maxIterations = 90
+          # Aguarda até 15 minutos por um lock ocupado sem iniciar lote concorrente.
+          $maxInProgressWaitSeconds = 900
           $cycleCompleted = $false
 
           while ($iteration -lt $maxIterations) {
             $iteration++
             Write-Host "Iniciando lote $iteration/$maxIterations desta execução..."
             $attempt = 0
-            $responseData = $null
+            $inProgressWaitedSeconds = 0
 
             while ($true) {
-              $attempt++
+              $responseData = $null
+              $retryAfterHeader = $null
 
               # Solicita um token OIDC novo para cada tentativa.
               $separator = if ($env:ACTIONS_ID_TOKEN_REQUEST_URL.Contains("?")) { "&" } else { "?" }
@@ -103,11 +106,13 @@ jobs:
                 } -ContentType "application/json" -Body "{}" -TimeoutSec 180
                 $httpStatus = [int]$http.StatusCode
                 $responseText = [string]$http.Content
+                $retryAfterHeader = [string]$http.Headers["Retry-After"]
               }
               catch {
                 $exception = $_.Exception
                 if ($null -ne $exception.Response) {
                   try { $httpStatus = [int]$exception.Response.StatusCode } catch {}
+                  try { $retryAfterHeader = [string]$exception.Response.Headers["Retry-After"] } catch {}
                   try {
                     $stream = $exception.Response.GetResponseStream()
                     if ($null -ne $stream) {
@@ -134,12 +139,37 @@ jobs:
                 $hasSkipped = $responseData.PSObject.Properties.Name -contains "skipped"
               }
 
+              $isInProgress = $httpStatus -eq 409 -and
+                $null -ne $responseData -and $responseData.ok -eq $false -and
+                $responseData.inProgress -eq $true
+              if ($isInProgress) {
+                $retryAfterSeconds = 30
+                $parsedRetryAfter = 0
+                if (-not [string]::IsNullOrWhiteSpace($retryAfterHeader) -and
+                    [int]::TryParse($retryAfterHeader, [ref]$parsedRetryAfter) -and
+                    $parsedRetryAfter -gt 0) {
+                  $retryAfterSeconds = $parsedRetryAfter
+                } elseif ($null -ne $responseData.retryAfterSeconds -and
+                    [int]::TryParse([string]$responseData.retryAfterSeconds, [ref]$parsedRetryAfter) -and
+                    $parsedRetryAfter -gt 0) {
+                  $retryAfterSeconds = $parsedRetryAfter
+                }
+                if ($inProgressWaitedSeconds + $retryAfterSeconds -gt $maxInProgressWaitSeconds) {
+                  throw "Outra sincronização continua ativa; limite de espera de 15 minutos atingido no lote $iteration."
+                }
+                $inProgressWaitedSeconds += $retryAfterSeconds
+                Write-Host "Outra sincronização está ativa. Aguardando ${retryAfterSeconds}s sem consumir tentativa de erro."
+                Start-Sleep -Seconds $retryAfterSeconds
+                continue
+              }
+
               if ($httpStatus -ge 200 -and $httpStatus -lt 300 -and
                   $null -ne $responseData -and $responseData.ok -eq $true -and
                   -not $hasSkipped) {
                 break
               }
 
+              $attempt++
               Write-Warning "Tentativa $attempt/10 não concluiu o lote $iteration (HTTP $httpStatus)."
               if ($responseText) { Write-Host $responseText }
               if ($attempt -ge 10) {
