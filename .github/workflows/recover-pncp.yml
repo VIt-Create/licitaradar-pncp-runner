@@ -1,0 +1,86 @@
+name: Recuperação automática da sincronização PNCP
+
+on:
+  # Verifica a cada cinco minutos se a última sincronização terminou inesperadamente.
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: none
+
+jobs:
+  recover:
+    name: Verificar e retomar sincronização
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Detectar execução parada e solicitar continuação
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+            throw "GITHUB_TOKEN indisponível."
+          }
+
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2022-11-28"
+          }
+          $base = "https://api.github.com/repos/$env:GITHUB_REPOSITORY"
+          $runsUri = "$base/actions/workflows/473146838/runs?per_page=20"
+          $result = Invoke-RestMethod -Method Get -Uri $runsUri -Headers $headers
+          $runs = @($result.workflow_runs | Sort-Object { [datetime]$_.created_at } -Descending)
+
+          if ($runs.Count -eq 0) {
+            Write-Host "Nenhuma execução encontrada; nenhuma ação automática será tomada."
+            exit 0
+          }
+
+          $active = @($runs | Where-Object { $_.status -in @("queued", "in_progress", "waiting", "pending", "requested") })
+          if ($active.Count -gt 0) {
+            Write-Host "Já existe uma sincronização ativa ou na fila. Nenhuma nova execução será criada."
+            exit 0
+          }
+
+          $latest = $runs[0]
+          Write-Host "Última execução: #$($latest.run_number), status=$($latest.status), conclusão=$($latest.conclusion)."
+
+          if ($latest.conclusion -eq "success") {
+            Write-Host "A última sincronização terminou com sucesso. Nada a fazer."
+            exit 0
+          }
+
+          if ($latest.conclusion -notin @("failure", "cancelled", "timed_out", "action_required", "stale")) {
+            Write-Host "Conclusão não elegível para retomada automática. Nada a fazer."
+            exit 0
+          }
+
+          $finishedAt = [datetime]$latest.updated_at
+          if (([datetime]::UtcNow - $finishedAt.ToUniversalTime()).TotalMinutes -lt 2) {
+            Write-Host "A execução terminou há menos de dois minutos. Aguardando a próxima verificação."
+            exit 0
+          }
+
+          # Run #6 é o ponto de partida desta política; execuções anteriores não contam.
+          $baselineRunId = 52639411537
+          $maxAutomaticAttempts = 8
+          $failedSinceBaseline = @($runs | Where-Object {
+            [long]$_.id -ge $baselineRunId -and
+            $_.status -eq "completed" -and
+            $_.conclusion -in @("failure", "cancelled", "timed_out", "action_required", "stale")
+          }).Count
+
+          if ($failedSinceBaseline -ge $maxAutomaticAttempts) {
+            throw "Limite de $maxAutomaticAttempts execuções consecutivas sem sucesso atingido. Interrompendo novas tentativas para evitar um ciclo infinito; é necessária análise dos logs."
+          }
+
+          Write-Host "Falha/cancelamento detectado. Solicitando nova execução ($failedSinceBaseline de $maxAutomaticAttempts tentativas contabilizadas)."
+          $dispatchUri = "$base/actions/workflows/sync-pncp.yml/dispatches"
+          $body = @{ ref = "main" } | ConvertTo-Json -Compress
+          Invoke-RestMethod -Method Post -Uri $dispatchUri -Headers $headers -ContentType "application/json" -Body $body
+          Write-Host "Nova sincronização solicitada. O grupo de concorrência do workflow principal impede sobreposição."
