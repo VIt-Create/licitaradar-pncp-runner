@@ -72,8 +72,8 @@ jobs:
 
           $iteration = 0
           $maxIterations = 90
-          # Aguarda até 15 minutos por um lock ocupado sem iniciar lote concorrente.
-          $maxInProgressWaitSeconds = 900
+          # Aguarda até 60 minutos por um lock ocupado sem iniciar lote concorrente.
+          $maxInProgressWaitSeconds = 3600
           $cycleCompleted = $false
 
           while ($iteration -lt $maxIterations) {
@@ -170,7 +170,7 @@ jobs:
                   $retryAfterSeconds = $parsedRetryAfter
                 }
                 if ($inProgressWaitedSeconds + $retryAfterSeconds -gt $maxInProgressWaitSeconds) {
-                  throw "Outra sincronização continua ativa; limite de espera de 15 minutos atingido no lote $iteration."
+                  throw "Outra sincronização continua ativa; limite de espera de 60 minutos atingido no lote $iteration."
                 }
                 $inProgressWaitedSeconds += $retryAfterSeconds
                 Write-Host "Outra sincronização está ativa. Aguardando ${retryAfterSeconds}s sem consumir tentativa de erro."
