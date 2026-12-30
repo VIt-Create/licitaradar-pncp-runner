@@ -25,7 +25,7 @@ jobs:
   sync-pncp:
     name: Atualizar licitações pelo PNCP
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 360
     steps:
       - name: Processar lotes sucessivos e continuar pelo cursor salvo
         shell: pwsh
